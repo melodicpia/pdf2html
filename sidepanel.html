@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Paper2HTML</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <div class="app">
+    <header class="app-header">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="Paper2HTML" class="brand-icon">
+        <div>
+          <h1>Paper2HTML</h1>
+          <p class="subtitle">논문 PDF → 몰입형 번역 HTML</p>
+        </div>
+      </div>
+      <nav class="tabs" role="tablist">
+        <button type="button" class="tab-btn active" data-tab="convert">변환</button>
+        <button type="button" class="tab-btn" data-tab="history">기록</button>
+        <button type="button" class="tab-btn" data-tab="settings">설정</button>
+      </nav>
+    </header>
+
+    <div id="global-toast" class="toast hidden"></div>
+
+    <!-- TAB 1: CONVERT -->
+    <main id="tab-convert" class="tab-panel active">
+      <section class="card" id="file-access-warning" hidden>
+        <div class="alert alert-warn">
+          <div class="alert-title">로컬 파일(file://) 접근 권한이 꺼져 있습니다</div>
+          <p class="alert-desc">
+            PC에 저장된 PDF를 바로 불러오고 변환된 HTML을 새 탭에서 열려면, 확장 프로그램 설정에서
+            <strong>‘파일 URL에 대한 액세스 허용’</strong>을 켜주세요. (몰입형 번역에도 동일하게 켜야 합니다.)
+          </p>
+          <button type="button" id="btn-open-ext-settings" class="btn btn-sm btn-warn">
+            확장 프로그램 설정 열기
+          </button>
+        </div>
+      </section>
+
+      <section class="card" id="api-key-warning" hidden>
+        <div class="alert alert-info">
+          <div class="alert-title">Gemini API 키가 필요합니다</div>
+          <p class="alert-desc">변환을 시작하기 전에 [설정] 탭에서 Gemini API 키를 입력해 주세요.</p>
+          <button type="button" id="btn-goto-settings" class="btn btn-sm btn-primary">설정으로 이동</button>
+        </div>
+      </section>
+
+      <!-- Active Tab & File Input -->
+      <section class="card">
+        <div class="section-title">1. PDF 불러오기</div>
+
+        <div id="active-tab-box" class="active-tab-box hidden">
+          <div class="active-tab-meta">
+            <span id="active-tab-badge" class="badge">PDF</span>
+            <span id="active-tab-name" class="active-tab-name"></span>
+          </div>
+          <div id="active-tab-url" class="active-tab-url"></div>
+          <button type="button" id="btn-load-tab-pdf" class="btn btn-secondary btn-full">
+            현재 탭 PDF 불러오기
+          </button>
+        </div>
+
+        <div id="dropzone" class="dropzone" tabindex="0">
+          <div class="dropzone-icon">📄</div>
+          <div class="dropzone-text">PDF 파일을 여기에 끌어다 놓거나 클릭하여 선택</div>
+          <div class="dropzone-sub">로컬 PDF 파일 또는 위 버튼으로 현재 탭 문서 로드</div>
+          <input type="file" id="file-input" accept="application/pdf,.pdf" hidden>
+        </div>
+      </section>
+
+      <!-- Document Info & Cost Control -->
+      <section class="card hidden" id="doc-card">
+        <div class="section-title">2. 변환 옵션 및 비용 확인</div>
+
+        <div class="doc-summary">
+          <div class="doc-name" id="doc-name">-</div>
+          <div class="doc-meta" id="doc-meta">총 0페이지</div>
+        </div>
+
+        <div id="cache-hit-banner" class="alert alert-success hidden">
+          <div class="alert-title">이미 변환된 캐시가 있습니다 (추가 비용 ₩0)</div>
+          <p class="alert-desc" id="cache-hit-desc"></p>
+          <div class="btn-row">
+            <button type="button" id="btn-open-cached" class="btn btn-sm btn-success">
+              캐시된 HTML 바로 열기
+            </button>
+            <button type="button" id="btn-force-reconvert" class="btn btn-sm btn-ghost">
+              새로 변환
+            </button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="page-range-input">변환할 페이지 범위</label>
+          <input type="text" id="page-range-input" placeholder="예: 1-20 또는 1-5, 8">
+          <div class="preset-row">
+            <button type="button" class="chip-btn" id="preset-all">전체</button>
+            <button type="button" class="chip-btn" id="preset-3">앞 3p 테스트</button>
+            <button type="button" class="chip-btn" id="preset-10">앞 10p</button>
+          </div>
+          <div id="range-error" class="field-error hidden"></div>
+        </div>
+
+        <div class="form-group">
+          <label for="model-select">Gemini 모델</label>
+          <select id="model-select"></select>
+        </div>
+
+        <div class="cost-box" id="cost-estimate-box">
+          <div class="cost-row">
+            <span>예상 비용 (<span id="est-pages">0</span>p)</span>
+            <strong id="est-cost-text">$0.000 (약 0원)</strong>
+          </div>
+          <div class="cost-sub" id="est-tokens-text">입력 ~0 / 출력 ~0 토큰</div>
+        </div>
+
+        <div id="cost-cap-warning" class="alert alert-warn hidden">
+          <div class="alert-title">1회 비용 상한 초과</div>
+          <p class="alert-desc" id="cost-cap-desc"></p>
+        </div>
+
+        <div class="btn-row">
+          <button type="button" id="btn-start-convert" class="btn btn-primary btn-full">
+            HTML로 변환 시작
+          </button>
+          <button type="button" id="btn-cancel-convert" class="btn btn-danger btn-full hidden">
+            변환 중단
+          </button>
+        </div>
+      </section>
+
+      <!-- Progress & Result -->
+      <section class="card hidden" id="progress-card">
+        <div class="section-title">3. 진행 상태 및 결과</div>
+
+        <div class="progress-header">
+          <span id="progress-status">준비 중...</span>
+          <span id="progress-pct">0%</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="progress-bar"></div>
+        </div>
+
+        <div class="live-stats">
+          <span>실제 토큰: <strong id="live-tokens">0</strong></span>
+          <span>누적 비용: <strong id="live-cost">$0.000</strong></span>
+        </div>
+
+        <div id="result-box" class="result-box hidden">
+          <div class="result-title">변환 완료!</div>
+          <p class="result-desc" id="result-desc"></p>
+          <div class="btn-row">
+            <button type="button" id="btn-reopen-html" class="btn btn-primary">HTML 다시 열기</button>
+            <button type="button" id="btn-redownload-html" class="btn btn-secondary">다시 다운로드</button>
+          </div>
+        </div>
+
+        <div id="convert-error-box" class="alert alert-danger hidden">
+          <div class="alert-title">변환 중 오류가 발생했습니다</div>
+          <p class="alert-desc" id="convert-error-text"></p>
+        </div>
+      </section>
+    </main>
+
+    <!-- TAB 2: HISTORY -->
+    <main id="tab-history" class="tab-panel">
+      <section class="card">
+        <div class="section-header-row">
+          <div class="section-title">변환 기록 (로컬 캐시)</div>
+          <button type="button" id="btn-clear-cache" class="btn btn-sm btn-ghost">전체 비우기</button>
+        </div>
+        <p class="muted-note">한 번 변환한 문서는 브라우저에 저장되어 재과금 없이 다시 열 수 있습니다.</p>
+        <div id="history-list" class="history-list"></div>
+      </section>
+    </main>
+
+    <!-- TAB 3: SETTINGS -->
+    <main id="tab-settings" class="tab-panel">
+      <section class="card">
+        <div class="section-title">Gemini API 설정</div>
+
+        <div class="form-group">
+          <label for="setting-api-key">Gemini API 키</label>
+          <div class="input-with-btn">
+            <input type="password" id="setting-api-key" placeholder="AIza...">
+            <button type="button" id="btn-toggle-key" class="btn btn-sm btn-ghost">보기</button>
+          </div>
+          <div class="helper-row">
+            <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">
+              Google AI Studio에서 키 발급 ↗
+            </a>
+            <button type="button" id="btn-test-key" class="btn btn-sm btn-secondary">연결 테스트</button>
+          </div>
+          <div id="key-test-result" class="key-test-result hidden"></div>
+        </div>
+
+        <div class="form-group">
+          <label for="setting-default-model">기본 모델</label>
+          <select id="setting-default-model"></select>
+        </div>
+
+        <div class="form-group">
+          <label for="setting-custom-model">커스텀 모델 ID (선택 사항)</label>
+          <input type="text" id="setting-custom-model" placeholder="비워두면 위 기본 모델 사용">
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-title">비용 통제 및 성능</div>
+
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="setting-max-cost">1회 최대 비용 상한 ($)</label>
+            <input type="number" id="setting-max-cost" min="0.01" max="50" step="0.05">
+          </div>
+          <div class="form-group">
+            <label for="setting-chunk-size">청크당 페이지 수</label>
+            <select id="setting-chunk-size">
+              <option value="1">1페이지 (고정밀)</option>
+              <option value="2">2페이지 (균형 · 추천)</option>
+              <option value="3">3페이지 (빠름)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="setting-concurrency">동시 API 요청 수</label>
+            <select id="setting-concurrency">
+              <option value="1">1 (안정적)</option>
+              <option value="2">2 (추천)</option>
+              <option value="3">3 (빠름)</option>
+            </select>
+          </div>
+          <div class="form-group checkbox-group">
+            <label class="checkbox-label">
+              <input type="checkbox" id="setting-auto-open">
+              <span>완료 시 HTML 자동 열기</span>
+            </label>
+          </div>
+        </div>
+
+        <button type="button" id="btn-save-settings" class="btn btn-primary btn-full">설정 저장</button>
+      </section>
+
+      <section class="card">
+        <div class="section-header-row">
+          <div class="section-title">API 사용량 대시보드</div>
+          <button type="button" id="btn-reset-usage" class="btn btn-sm btn-ghost">초기화</button>
+        </div>
+
+        <div class="usage-grid">
+          <div class="usage-card">
+            <div class="usage-label" id="usage-month-label">이번 달</div>
+            <div class="usage-value" id="usage-month-cost">$0.000</div>
+            <div class="usage-sub" id="usage-month-detail">0회 · 0 토큰</div>
+          </div>
+          <div class="usage-card">
+            <div class="usage-label">누적 전체</div>
+            <div class="usage-value" id="usage-total-cost">$0.000</div>
+            <div class="usage-sub" id="usage-total-detail">0회 · 0 토큰</div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="vendor/katex/katex.min.js"></script>
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>
