@@ -10,7 +10,8 @@ import {
   saveCachedDoc,
   listCachedDocs,
   deleteCachedDoc,
-  clearCache
+  clearCache,
+  saveViewerSession
 } from './lib/storage.js';
 import {
   loadPdfDocument,
@@ -350,6 +351,32 @@ async function saveAndOpenHtml(html, pdfFileName, shouldAutoOpen = true) {
   return downloadId;
 }
 
+async function openInWebViewer(payload) {
+  const sessionId =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `s_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+  await saveViewerSession({
+    id: sessionId,
+    title: payload.title || payload.fileName || 'Paper2HTML Viewer',
+    lang: payload.lang || 'en',
+    metaLine: payload.metaLine || '',
+    bodyHtml: payload.bodyHtml || '',
+    tocHtml: payload.tocHtml || '',
+    html: payload.html || '',
+    fileName: payload.fileName || 'paper.pdf',
+    createdAt: Date.now()
+  });
+
+  const viewerUrl = (
+    state.settings?.viewerUrl || 'https://melodicpia.github.io/pdf2html/viewer.html'
+  ).trim();
+  const sep = viewerUrl.includes('?') ? '&' : '?';
+  const targetUrl = `${viewerUrl}${sep}session=${encodeURIComponent(sessionId)}`;
+  await chrome.tabs.create({ url: targetUrl });
+}
+
 async function openDownloadedHtml(downloadId) {
   if (!downloadId) return;
   try {
@@ -422,9 +449,32 @@ async function runConversion() {
   let completedPages = 0;
   let totalPromptTokens = 0;
   let totalCandidatesTokens = 0;
+  let totalThoughtsTokens = 0;
   let totalCostUsd = 0;
   let detectedLang = 'en';
   const pageResultMap = new Map();
+  const failedPages = [];
+
+  function releaseCanvasMap(canvasMap) {
+    for (const c of canvasMap.values()) {
+      c.width = 0;
+      c.height = 0;
+    }
+    canvasMap.clear();
+  }
+
+  function updateProgressUi() {
+    const pct = Math.round((completedPages / totalPages) * 100);
+    $('progress-bar').style.width = `${pct}%`;
+    $('progress-pct').textContent = `${pct}%`;
+    $('progress-status').textContent = `${completedPages} / ${totalPages} 페이지 변환 완료`;
+    $('live-tokens').textContent = (
+      totalPromptTokens +
+      totalCandidatesTokens +
+      totalThoughtsTokens
+    ).toLocaleString();
+    $('live-cost').textContent = `${formatUsd(totalCostUsd)} (${formatKrw(totalCostUsd)})`;
+  }
 
   try {
     let nextChunkIdx = 0;
@@ -441,7 +491,10 @@ async function runConversion() {
         const rendered = [];
         const canvasMap = new Map();
         for (const pNum of chunkPages) {
-          if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+          if (signal.aborted) {
+            releaseCanvasMap(canvasMap);
+            throw new DOMException('Aborted', 'AbortError');
+          }
           const r = await renderPageToCanvas(state.currentPdf.pdfDoc, pNum, 1.8);
           rendered.push({ pageNumber: pNum, jpegBase64: r.jpegBase64 });
           canvasMap.set(pNum, r.canvas);
@@ -449,53 +502,71 @@ async function runConversion() {
 
         $('progress-status').textContent = `Gemini 변환 중 (${completedPages}/${totalPages} 페이지 완료)...`;
 
-        // 2. Call Gemini API
-        const res = await convertPageChunk({
-          apiKey: settings.apiKey.trim(),
-          modelId,
-          pages: rendered,
-          signal
-        });
+        // 2. Call Gemini API with chunk-level fault tolerance
+        try {
+          const res = await convertPageChunk({
+            apiKey: settings.apiKey.trim(),
+            modelId,
+            pages: rendered,
+            signal
+          });
 
-        if (res.lang) {
-          detectedLang = res.lang;
-        }
+          if (res.lang) {
+            detectedLang = res.lang;
+          }
 
-        // 3. Crop figures immediately and release page canvases to keep memory low
-        for (const pageObj of res.pages) {
-          const pNum = Number(pageObj.pageNumber);
-          const canvas = canvasMap.get(pNum);
-          const blocks = Array.isArray(pageObj.blocks) ? pageObj.blocks : [];
-          for (const block of blocks) {
-            if (block?.type === 'figure' && block.bbox && canvas) {
-              const cropped = cropFigureFromCanvas(canvas, block.bbox);
-              if (cropped) {
-                block.imageDataUrl = cropped;
+          // 3. Crop figures immediately and release page canvases to keep memory low
+          for (const pageObj of res.pages) {
+            const pNum = Number(pageObj.pageNumber);
+            const canvas = canvasMap.get(pNum);
+            const blocks = Array.isArray(pageObj.blocks) ? pageObj.blocks : [];
+            for (const block of blocks) {
+              if (block?.type === 'figure' && block.bbox && canvas) {
+                const cropped = cropFigureFromCanvas(canvas, block.bbox);
+                if (cropped) {
+                  block.imageDataUrl = cropped;
+                }
               }
             }
+            pageResultMap.set(pNum, { pageNumber: pNum, blocks });
           }
-          pageResultMap.set(pNum, { pageNumber: pNum, blocks });
+
+          // 4. Update token & cost stats
+          const chunkCost = calculateActualCost(res.usageMetadata, modelId);
+          totalPromptTokens += Number(res.usageMetadata?.promptTokenCount) || 0;
+          totalCandidatesTokens += Number(res.usageMetadata?.candidatesTokenCount) || 0;
+          totalThoughtsTokens += Number(res.usageMetadata?.thoughtsTokenCount) || 0;
+          totalCostUsd += chunkCost;
+          completedPages += chunkPages.length;
+          updateProgressUi();
+        } catch (chunkErr) {
+          if (chunkErr?.name === 'AbortError') {
+            throw chunkErr;
+          }
+          if (/Gemini API 오류 \((400|401|403|404)\)/.test(chunkErr?.message || '')) {
+            state.abortController?.abort();
+            throw chunkErr;
+          }
+
+          console.warn(`Chunk [${chunkPages.join(', ')}] failed, continuing:`, chunkErr);
+          const errMsg = chunkErr?.message || '알 수 없는 오류';
+          for (const pNum of chunkPages) {
+            failedPages.push(pNum);
+            pageResultMap.set(pNum, {
+              pageNumber: pNum,
+              blocks: [
+                {
+                  type: 'blockquote',
+                  text: `[변환 실패 — ${pNum}페이지를 건너뛰었습니다: ${errMsg}]`
+                }
+              ]
+            });
+          }
+          completedPages += chunkPages.length;
+          updateProgressUi();
+        } finally {
+          releaseCanvasMap(canvasMap);
         }
-
-        for (const c of canvasMap.values()) {
-          c.width = 0;
-          c.height = 0;
-        }
-        canvasMap.clear();
-
-        // 4. Update token & cost stats
-        const chunkCost = calculateActualCost(res.usageMetadata, modelId);
-        totalPromptTokens += Number(res.usageMetadata?.promptTokenCount) || 0;
-        totalCandidatesTokens += Number(res.usageMetadata?.candidatesTokenCount) || 0;
-        totalCostUsd += chunkCost;
-        completedPages += chunkPages.length;
-
-        const pct = Math.round((completedPages / totalPages) * 100);
-        $('progress-bar').style.width = `${pct}%`;
-        $('progress-pct').textContent = `${pct}%`;
-        $('progress-status').textContent = `${completedPages} / ${totalPages} 페이지 변환 완료`;
-        $('live-tokens').textContent = (totalPromptTokens + totalCandidatesTokens).toLocaleString();
-        $('live-cost').textContent = `${formatUsd(totalCostUsd)} (${formatKrw(totalCostUsd)})`;
       }
     }
 
@@ -505,7 +576,10 @@ async function runConversion() {
     // Record cumulative usage
     await recordUsage(
       modelId,
-      { promptTokenCount: totalPromptTokens, candidatesTokenCount: totalCandidatesTokens },
+      {
+        promptTokenCount: totalPromptTokens,
+        candidatesTokenCount: totalCandidatesTokens + totalThoughtsTokens
+      },
       totalCostUsd,
       true
     );
@@ -516,7 +590,7 @@ async function runConversion() {
     );
 
     $('progress-status').textContent = 'HTML 문서 생성 중...';
-    const { html, title } = buildStandaloneHtml({
+    const built = buildStandaloneHtml({
       fileName: state.currentPdf.fileName,
       pagesData: orderedPages,
       lang: detectedLang,
@@ -525,32 +599,64 @@ async function runConversion() {
         model: modelId
       }
     });
+    const { html, title, lang: builtLang, metaLine, bodyHtml, tocHtml } = built;
 
-    // Save to IndexedDB cache
-    await saveCachedDoc({
-      key: cacheKey,
-      sha256: state.currentPdf.sha256,
-      fileName: state.currentPdf.fileName,
-      pageRange: rangeKey,
-      title,
+    // Save to IndexedDB cache only when every requested page succeeded
+    if (failedPages.length === 0) {
+      await saveCachedDoc({
+        key: cacheKey,
+        sha256: state.currentPdf.sha256,
+        fileName: state.currentPdf.fileName,
+        pageRange: rangeKey,
+        title,
+        lang: builtLang,
+        metaLine,
+        bodyHtml,
+        tocHtml,
+        html,
+        createdAt: Date.now(),
+        model: modelId,
+        costUsd: totalCostUsd,
+        pageCount: pages.length
+      });
+    }
+
+    const viewerMode = settings.viewerMode || 'web';
+    const shouldAutoOpen = settings.autoOpenHtml !== false;
+
+    // Always save standalone .html locally; open in HTTPS web viewer or local file per viewerMode
+    const downloadId = await saveAndOpenHtml(
       html,
-      createdAt: Date.now(),
-      model: modelId,
-      costUsd: totalCostUsd,
-      pageCount: pages.length
-    });
+      state.currentPdf.fileName,
+      shouldAutoOpen && viewerMode === 'local'
+    );
+    state.lastOutput = {
+      html,
+      title,
+      lang: builtLang,
+      metaLine,
+      bodyHtml,
+      tocHtml,
+      fileName: state.currentPdf.fileName,
+      downloadId
+    };
 
-    // Download & auto-open
-    await saveAndOpenHtml(html, state.currentPdf.fileName, settings.autoOpenHtml !== false);
+    if (shouldAutoOpen && viewerMode !== 'local') {
+      await openInWebViewer(state.lastOutput);
+    }
 
-    $('progress-status').textContent = '완료';
+    $('progress-status').textContent = failedPages.length ? '일부 페이지 제외 완료' : '완료';
+    const failedNote = failedPages.length
+      ? ` · 실패한 페이지(${failedPages.sort((a, b) => a - b).join(', ')}p)는 안내 문구로 대체됨`
+      : '';
     $('result-desc').textContent = `저장 위치: 다운로드/Paper2HTML/ · 실제 비용: ${formatUsd(
       totalCostUsd
-    )} (${formatKrw(totalCostUsd)})`;
+    )} (${formatKrw(totalCostUsd)})${failedNote}`;
     $('result-box').classList.remove('hidden');
 
     await updateRangeAndCostUi();
   } catch (err) {
+    state.abortController?.abort();
     if (err?.name === 'AbortError') {
       $('progress-status').textContent = '사용자에 의해 중단됨';
       showToast('변환이 중단되었습니다.');
@@ -599,9 +705,22 @@ async function renderHistoryList() {
     const openBtn = document.createElement('button');
     openBtn.type = 'button';
     openBtn.className = 'btn btn-sm btn-primary';
-    openBtn.textContent = 'HTML 저장 및 열기';
+    openBtn.textContent = (state.settings?.viewerMode || 'web') === 'local' ? 'HTML 저장 및 열기' : '웹 뷰어로 열기';
     openBtn.addEventListener('click', async () => {
-      await saveAndOpenHtml(item.html, item.fileName, true);
+      if ((state.settings?.viewerMode || 'web') === 'local') {
+        await saveAndOpenHtml(item.html, item.fileName, true);
+      } else {
+        await openInWebViewer(item);
+      }
+    });
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'btn btn-sm btn-secondary';
+    saveBtn.textContent = '저장';
+    saveBtn.addEventListener('click', async () => {
+      await saveAndOpenHtml(item.html, item.fileName, false);
+      showToast('HTML을 저장했습니다.');
     });
 
     const delBtn = document.createElement('button');
@@ -615,6 +734,7 @@ async function renderHistoryList() {
     });
 
     btnRow.appendChild(openBtn);
+    btnRow.appendChild(saveBtn);
     btnRow.appendChild(delBtn);
     row.appendChild(titleEl);
     row.appendChild(metaEl);
@@ -636,6 +756,9 @@ async function loadSettingsToUi() {
   $('setting-chunk-size').value = String(s.pagesPerChunk ?? 2);
   $('setting-concurrency').value = String(s.concurrency ?? 2);
   $('setting-auto-open').checked = s.autoOpenHtml !== false;
+  $('setting-viewer-mode').value = s.viewerMode || 'web';
+  $('setting-viewer-url').value =
+    s.viewerUrl || 'https://melodicpia.github.io/pdf2html/viewer.html';
 
   $('api-key-warning').hidden = Boolean(s.apiKey?.trim());
 }
@@ -723,7 +846,11 @@ function bindEvents() {
 
   $('btn-open-cached').addEventListener('click', async () => {
     if (!state.cachedMatch) return;
-    await saveAndOpenHtml(state.cachedMatch.html, state.cachedMatch.fileName, true);
+    if ((state.settings?.viewerMode || 'web') === 'local') {
+      await saveAndOpenHtml(state.cachedMatch.html, state.cachedMatch.fileName, true);
+    } else {
+      await openInWebViewer(state.cachedMatch);
+    }
     showToast('캐시된 HTML을 열었습니다.');
   });
 
@@ -734,8 +861,13 @@ function bindEvents() {
   });
 
   $('btn-reopen-html').addEventListener('click', async () => {
-    if (state.lastOutput?.downloadId) {
-      await openDownloadedHtml(state.lastOutput.downloadId);
+    if (!state.lastOutput) return;
+    if ((state.settings?.viewerMode || 'web') === 'local') {
+      if (state.lastOutput.downloadId) {
+        await openDownloadedHtml(state.lastOutput.downloadId);
+      }
+    } else {
+      await openInWebViewer(state.lastOutput);
     }
   });
   $('btn-redownload-html').addEventListener('click', async () => {
@@ -786,7 +918,11 @@ function bindEvents() {
       maxCostPerRunUsd: Math.max(0.01, Number($('setting-max-cost').value) || 0.5),
       pagesPerChunk: Number($('setting-chunk-size').value) || 2,
       concurrency: Number($('setting-concurrency').value) || 2,
-      autoOpenHtml: $('setting-auto-open').checked
+      autoOpenHtml: $('setting-auto-open').checked,
+      viewerMode: $('setting-viewer-mode').value || 'web',
+      viewerUrl:
+        $('setting-viewer-url').value.trim() ||
+        'https://melodicpia.github.io/pdf2html/viewer.html'
     });
     state.settings = next;
     populateModelSelects();
